@@ -1,6 +1,8 @@
 # moonkale-julia
 
-Julia for [Moonkale](https://github.com/MathStruct/Moonkale) — today one crate, **`moonkale-ext-lux`**, with three block libraries for Moonkale's flow editor:
+Julia for [Moonkale](https://github.com/MathStruct/Moonkale): the crate **`moonkale-ext-lux`**, with three block libraries for Moonkale's flow editor, and the Julia package **`Moonkale.jl`**, with which a program sends its state while it runs ([below](#moonkalejl)).
+
+The crate has:
 
 - **Lux.jl** ([lux.csail.mit.edu](https://lux.csail.mit.edu)): layers (`Dense`, `Conv`, `MaxPool`, `Flatten`, `Dropout`, `BatchNorm`), activations, an input, a loss and an optimiser, with tensor-shape ports (a shape mismatch is a red wire), and code generation to a Julia file (`Lux.Chain(…)` plus a training scaffold) that runs with `julia model.jl`.
 - **ModelingToolkit** (since v0.2.0): acausal, domain-typed components — Resistor, Capacitor, Inductor, Voltage, Ground; Mass, Spring, Damper, Fixed — and code generation to `circuit.jl`: `@named` components, one `connect` per net, `structural_simplify` and a solved ODE problem.
@@ -25,6 +27,23 @@ cd packages/web && dx serve --features julia
 ```
 
 then switch it on in **Settings → Extensions → Lux.jl library**; the flow editor's palette gets the Lux blocks, and **Generate** writes the Julia file. The generated Lux code needs `Lux`, `Optimisers`, `Zygote` and `Random` in your Julia environment, the circuit `ModelingToolkit`, `ModelingToolkitStandardLibrary` and `OrdinaryDiffEq`, the factor graph `RxInfer`; the extension itself has no Julia dependency.
+
+## Moonkale.jl
+
+A Julia package without dependencies outside the standard library (Julia 1.10 or newer). A program tells it what changed at each step, and it prints one JSON line for that, between whatever else the program prints. The lines are described in Moonkale's ADR-0035. **Moonkale does not show them yet**; its crate `moonkale-live` reads them.
+
+```julia
+using Moonkale
+
+Moonkale.watch(kind = "rxinfer", title = "chain", seed = 7) do run
+    for n in 1:100
+        # … one step of the model …
+        Moonkale.step!(run, n; scalars = (free_energy = F,), nodes = Dict("x" => (mean = m, var = v)))
+    end
+end
+```
+
+`Moonkale.jl/examples/chain.jl` is a whole program: `julia --project=Moonkale.jl Moonkale.jl/examples/chain.jl`. Tests: `julia --project=Moonkale.jl -e 'using Pkg; Pkg.test()'`. It is not registered; add it with `Pkg.add(url = "https://github.com/MathStruct/moonkale-julia", subdir = "Moonkale.jl")`.
 
 ## Developing it
 
