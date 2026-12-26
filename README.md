@@ -16,7 +16,7 @@ The Lux and ModelingToolkit generators understand **subflows** (since v0.3.0, Mo
 
 It lived in the Moonkale repository as `packages/extensions/lux` until Milestone 18 (phase 6.4): it is what its author needs, and for everyone else an opt-in extension, so it is off by default and built only when asked for.
 
-**Values on the flow.** A generated `inference.jl` also prints JSON lines (Moonkale's ADR-0035): after inference, one `step` per iteration with the posterior (`mean`, `var`) of every latent variable on its block and the free energy. Run it from a Moonkale terminal (or the flow's *Run* button) and the blocks show the values; the slider goes over the iterations. It needs no package beyond RxInfer. Variables inside a subsystem send nothing yet. The values arrive when inference has finished, not while it runs.
+**Values on the flow** (since v0.9.0). A generated `inference.jl` also prints JSON lines (Moonkale's ADR-0035): after inference, one `step` per iteration with the posterior (`mean`, `var`) of every latent variable on its block and the free energy. Run it from a Moonkale terminal (or the flow's *Run* button) and the blocks show the values; the slider goes over the iterations. It needs no package beyond RxInfer. Variables inside a subsystem send nothing yet. The values arrive when inference has finished, not while it runs.
 
 ## Using it
 
