@@ -244,17 +244,14 @@ fn expand(
     for w in wires {
         let (from_block, from_port, from_inner) = end(&w.from_block, &w.from_port)?;
         let (to_block, to_port, to_inner) = end(&w.to_block, &w.to_port)?;
-        remapped.push((
-            Wire {
-                id: w.id.clone(),
-                from_block,
-                from_port,
-                to_block,
-                to_port,
-            },
-            from_inner,
-            to_inner,
-        ));
+        // A copy with new ends, not a full `Wire { … }`: a wire may gain
+        // fields (Moonkale's edge directions), and this keeps them.
+        let mut wire = w.clone();
+        wire.from_block = from_block;
+        wire.from_port = from_port;
+        wire.to_block = to_block;
+        wire.to_port = to_port;
+        remapped.push((wire, from_inner, to_inner));
     }
     for (w, from_inner, to_inner) in remapped {
         if from_inner {
