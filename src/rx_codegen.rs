@@ -163,6 +163,8 @@ type Chain<'a> = Vec<(String, &'a Plate)>;
 
 /// A variable as the generator sees it.
 struct Var {
+    /// Its block's id after flattening (`sub/x` inside a subsystem).
+    id: String,
     name: String,
     /// The data, already Julia literals; empty = latent.
     data: Vec<String>,
@@ -400,6 +402,80 @@ impl Classes {
     }
 }
 
+/// The functions with which the program tells Moonkale what it found
+/// (Moonkale ADR-0035: one JSON object a line). They need nothing beyond
+/// Julia, and their names begin with `moonkale_`, which no variable may.
+const SENDER: &str = r#"# What Moonkale reads (its ADR-0035): one JSON line for each message.
+moonkale_send(tag, rest = "") = (println("{\"moonkale\":\"", tag, "\"", rest, "}"); flush(stdout))
+moonkale_number(x) = isfinite(x) ? string(Float64(x)) : isnan(x) ? "\"NaN\"" : x > 0 ? "\"Inf\"" : "\"-Inf\""
+moonkale_fields(q, at = "") = "\"mean$at\":" * moonkale_number(mean(q)) * ",\"var$at\":" * moonkale_number(var(q))
+moonkale_posterior(q) = "{" * moonkale_fields(q) * "}"
+moonkale_posterior(qs::AbstractVector) = "{" * join((moonkale_fields(q, "[$i]") for (i, q) in enumerate(qs)), ",") * "}"
+function moonkale_fail(err)
+    text = map(c -> c < ' ' || c == '"' || c == '\\' ? ' ' : c, first(sprint(showerror, err), 2000))
+    moonkale_send("end", ",\"ok\":false,\"message\":\"" * text * "\"")
+end
+moonkale_send("start", ",\"v\":1,\"kind\":\"rxinfer\",\"title\":\"factor graph\"")
+
+"#;
+
+/// A block id that can stand in a Julia and a JSON string as it is. A
+/// flow file is data: an id with a quote or a `$` in it is left out
+/// rather than written into the program. Blocks inside a subsystem have a
+/// `/` and are left out too: Moonkale draws values on the outer flow.
+fn plain_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// The lines after inference: one `step` per iteration with the posterior
+/// of every latent variable on its block, then the `end`.
+fn report(latent: &[&Stmt], mean_field: bool) -> String {
+    let (at, indent) = if mean_field {
+        ("[n]", "    ")
+    } else {
+        ("", "")
+    };
+    let mut text = String::from("\n");
+    if mean_field {
+        text.push_str("for n in eachindex(result.free_energy)\n");
+    } else {
+        text.push_str("n = 1\n");
+    }
+    text.push_str(&format!("{indent}nodes = String[]\n"));
+    for s in latent.iter().filter(|s| plain_id(&s.out.id)) {
+        text.push_str(&format!(
+            "{indent}push!(nodes, \"\\\"{}\\\":\" * moonkale_posterior(result.posteriors[:{}]{at}))\n",
+            s.out.id, s.out.name
+        ));
+    }
+    let energy = if mean_field {
+        "result.free_energy[n]"
+    } else {
+        "last(result.free_energy)"
+    };
+    text.push_str(&format!(
+        "{indent}moonkale_send(\"step\", \",\\\"n\\\":$n,\\\"scalars\\\":{{\\\"free_energy\\\":\" * moonkale_number({energy}) * \"}},\\\"nodes\\\":{{\" * join(nodes, \",\") * \"}}\")\n"
+    ));
+    if mean_field {
+        text.push_str("end\n");
+    }
+    text.push_str("moonkale_send(\"end\", \",\\\"ok\\\":true\")\n");
+    text
+}
+
+/// One factor's `~` statement and what it depends on.
+struct Stmt<'a> {
+    out: &'a Var,
+    line: String,
+    inputs: Vec<&'a Var>,
+    id: &'a str,
+    dist: &'a Dist,
+    plate: Option<String>,
+}
+
 pub fn generate(flow: &Flow, lib: &FlowLibrary) -> Result<Generated, String> {
     let prefix = format!("{}/", lib.id);
     let kind_of = |b: &Block| b.kind.strip_prefix(&prefix).map(str::to_string);
@@ -460,7 +536,7 @@ pub fn generate(flow: &Flow, lib: &FlowLibrary) -> Result<Generated, String> {
         });
         if k == "variable" {
             let short = param(b, "name", "x").trim().to_string();
-            if !is_ident(&short) {
+            if !is_ident(&short) || short.starts_with("moonkale_") {
                 return Err(format!("{id}: {short:?} is not a Julia variable name"));
             }
             let name = format!("{name_prefix}{short}");
@@ -474,7 +550,15 @@ pub fn generate(flow: &Flow, lib: &FlowLibrary) -> Result<Generated, String> {
                 .filter(|s| !s.is_empty())
                 .map(|s| float_lit(s).ok_or(format!("{name}: data value {s:?} is not a number")))
                 .collect::<Result<Vec<_>, _>>()?;
-            vars.insert(id.clone(), Var { name, data, plate });
+            vars.insert(
+                id.clone(),
+                Var {
+                    id: id.clone(),
+                    name,
+                    data,
+                    plate,
+                },
+            );
         } else if let Some(d) = dist(&k) {
             factors.push((id, b, d, plate));
         } else {
@@ -583,14 +667,6 @@ pub fn generate(flow: &Flow, lib: &FlowLibrary) -> Result<Generated, String> {
     };
 
     // Statements, and the dependencies between them.
-    struct Stmt<'a> {
-        out: &'a Var,
-        line: String,
-        inputs: Vec<&'a Var>,
-        id: &'a str,
-        dist: &'a Dist,
-        plate: Option<String>,
-    }
     let mut stmts: Vec<Stmt> = Vec::new();
     let mut generated_by: BTreeMap<&str, &str> = BTreeMap::new();
     let mut counts: BTreeSet<&str> = BTreeSet::new();
@@ -822,7 +898,10 @@ pub fn generate(flow: &Flow, lib: &FlowLibrary) -> Result<Generated, String> {
         }
         text.push_str("end\n\n");
     }
-    text.push_str("result = infer(\n    model = factor_graph(),\n");
+    text.push_str(SENDER);
+    text.push_str("result = try\n");
+    let call = text.len();
+    text.push_str("infer(\n    model = factor_graph(),\n");
     let data: Vec<String> = observed
         .iter()
         .map(|v| {
@@ -849,7 +928,12 @@ pub fn generate(flow: &Flow, lib: &FlowLibrary) -> Result<Generated, String> {
             "    constraints = MeanField(),\n    initialization = init,\n    iterations = 30,\n",
         );
     }
-    text.push_str(")\n");
+    text.push_str("    free_energy = true,\n)\n");
+    // The call stands in the `try`.
+    for line in text.split_off(call).lines() {
+        text.push_str(&format!("    {line}\n"));
+    }
+    text.push_str("catch err\n    moonkale_fail(err)\n    rethrow()\nend\n");
     let last = if mean_field { "[end]" } else { "" };
     for s in &latent {
         let n = &s.out.name;
@@ -862,6 +946,8 @@ pub fn generate(flow: &Flow, lib: &FlowLibrary) -> Result<Generated, String> {
             "println(\"mean({n}) = \", mean{dot}(result.posteriors[:{n}]{last}))\n"
         ));
     }
+
+    text.push_str(&report(&latent, mean_field));
 
     Ok(Generated {
         file_name: "inference.jl".into(),
@@ -1521,5 +1607,65 @@ mod tests {
             issues.iter().any(|i| i.message.contains("do not meet")),
             "{issues:?}"
         );
+    }
+
+    #[test]
+    fn the_program_tells_moonkale_what_it_found_on_each_latent_block() {
+        let lib = crate::rxinfer::library();
+        let text = generate(&coin(), &lib).unwrap().text;
+        assert!(text.contains("moonkale_send(\"start\""), "{text}");
+        assert!(
+            text.contains("\n    infer(\n        model = factor_graph(),\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("        free_energy = true,\n    )\ncatch err\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r#"push!(nodes, "\"theta\":" * moonkale_posterior(result.posteriors[:θ]))"#
+            ),
+            "{text}"
+        );
+        // The observed variable sends nothing.
+        assert!(!text.contains(r#""\"y\":""#), "{text}");
+        assert!(
+            text.ends_with("moonkale_send(\"end\", \",\\\"ok\\\":true\")\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_block_id_is_data_and_never_becomes_code() {
+        let lib = crate::rxinfer::library();
+        let mut f = coin();
+        let hostile = "x\"$(run(`id`))";
+        for b in &mut f.blocks {
+            if b.id == "theta" {
+                b.id = hostile.into();
+            }
+        }
+        for w in &mut f.wires {
+            for end in [&mut w.from_block, &mut w.to_block] {
+                if end == "theta" {
+                    *end = hostile.into();
+                }
+            }
+        }
+        let text = generate(&f, &lib).unwrap().text;
+        assert!(!text.contains("run(`id`)"), "{text}");
+    }
+
+    #[test]
+    fn a_variable_cannot_take_the_names_the_program_uses() {
+        let lib = crate::rxinfer::library();
+        let mut f = coin();
+        for b in &mut f.blocks {
+            if b.id == "theta" {
+                b.params.insert("name".into(), "moonkale_send".into());
+            }
+        }
+        assert!(generate(&f, &lib).is_err());
     }
 }
